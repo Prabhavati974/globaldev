@@ -66,6 +66,7 @@ const API = (() => {
   const enc = encodeURIComponent;
   const clean = s => String(s || "").replace(/[,()*%\\]/g, " ").trim().slice(0, 60);
   const clip = (v, max, name) => { v = String(v ?? "").trim(); if (v.length > max) fail(name + " is too long"); return v; };
+  const LEVELS = ["beginner", "intermediate", "expert"], AVAIL = ["available", "busy"], KINDS = ["solo", "team"];
   const CATS = ["Games", "Apps", "Websites", "AI", "Software", "Other"], STAT = ["idea", "in_progress", "testing", "completed"];
 
   function errMsg(d, status) {
@@ -105,8 +106,10 @@ const API = (() => {
     return raw(CFG.url + "/rest/v1" + path, { method: o.method || "GET", headers: h, body: o.body ? JSON.stringify(o.body) : undefined });
   }
   const need = () => (sess && sess.uid) || fail("Login required");
-  const userOut = (p, email) => ({ id: p.id, username: p.username, country: p.country, language: p.language, skills: list(p.skills), bio: p.bio, email: email, role: "user" });
+  const userOut = (p, email) => ({ id: p.id, username: p.username, country: p.country, language: p.language, skills: list(p.skills), bio: p.bio, kind: p.kind, team_name: p.team_name, level: p.level, specialty: p.specialty, availability: p.availability, price: p.price, email: email, role: "user" });
   const card = p => ({ id: p.id, name: p.name, category: p.category, status: p.status, visibility: p.visibility, owner: p.owner ? p.owner.username : "", description: (p.description || "").slice(0, 200), required_skills: list(p.required_skills), members: p.members && p.members[0] && p.members[0].count != null ? p.members[0].count : 0 });
+  const PK = ["game", "app", "website", "other"], HV = 100, HS = 10;
+  const pcard = p => ({ id: p.id, title: p.title, kind: p.kind, owner: p.owner ? p.owner.username : "", description: (p.description || "").slice(0, 150), price: p.price, views: p.views, stars: p.stars });
   const CARD_SEL = "*,owner:profiles!owner_id(username),members(count)";
   async function myProfile() { const r = await rest(`/profiles?id=eq.${need()}&select=*`); if (!r.length) fail("Profile not found"); return r[0]; }
 
@@ -134,14 +137,18 @@ const API = (() => {
     }
     if (key === "GET /users/me") return userOut(await myProfile(), sess && sess.email);
     if (key === "PATCH /users/me") {
-      const r = await rest(`/profiles?id=eq.${need()}`, { method: "PATCH", prefer: "return=representation", body: { country: clip(body.country, 60, "Country"), language: clip(body.language || "English", 30, "Language"), skills: clip(body.skills, 300, "Skills"), bio: clip(body.bio, 1000, "Bio") } });
+      const r = await rest(`/profiles?id=eq.${need()}`, { method: "PATCH", prefer: "return=representation", body: { country: clip(body.country, 60, "Country"), language: clip(body.language || "English", 30, "Language"), skills: clip(body.skills, 300, "Skills"), bio: clip(body.bio, 1000, "Bio"), kind: KINDS.includes(body.kind) ? body.kind : "solo", team_name: clip(body.team_name, 60, "Team name"), level: LEVELS.includes(body.level) ? body.level : "beginner", specialty: CATS.includes(body.specialty) ? body.specialty : "", availability: AVAIL.includes(body.availability) ? body.availability : "available", price: clip(body.price, 60, "Price") } });
       return userOut(r[0], sess.email);
     }
     if (key === "GET /developers") {
       const t = clean(q.get("q")), c = clean(q.get("country"));
-      let p = "/profiles?select=id,username,country,language,skills,bio&order=created_at.desc&limit=50";
+      let p = "/profiles?select=id,username,country,language,skills,bio,kind,team_name,level,specialty,availability,price&order=created_at.desc&limit=50";
       if (t) p += "&or=" + enc(`(username.ilike.*${t}*,skills.ilike.*${t}*)`);
       if (c) p += "&country=ilike." + enc(c);
+      const lv = q.get("level"), sp = q.get("specialty"), av = q.get("availability");
+      if (LEVELS.includes(lv)) p += "&level=eq." + lv;
+      if (CATS.includes(sp)) p += "&specialty=eq." + enc(sp);
+      if (AVAIL.includes(av)) p += "&availability=eq." + av;
       return (await rest(p)).map(u => userOut(u));
     }
     if (key === "POST /projects") {
@@ -195,6 +202,35 @@ const API = (() => {
       if (!r.length) fail("Project not found");
       return { ok: true };
     }
+    if (key === "GET /products" || key === "GET /hub") {
+      const t = clean(q.get("q")), k = q.get("kind") || "";
+      let p = `/products?select=${enc("*,owner:profiles!owner_id(username)")}&limit=50`;
+      if (key === "GET /hub") p += `&views=gte.${HV}&stars=gte.${HS}&order=stars.desc`;
+      else {
+        p += "&order=created_at.desc";
+        if (t) p += "&title=ilike." + enc("*" + t + "*");
+        if (PK.includes(k)) p += "&kind=eq." + k;
+      }
+      return (await rest(p)).map(pcard);
+    }
+    if (key === "POST /products") {
+      need(); const title = clip(body.title, 100, "Title"), link = clip(body.link, 300, "Link");
+      if (title.length < 3) fail("Title must be at least 3 characters");
+      if (link && !/^https:\/\//i.test(link)) fail("Demo link must start with https://");
+      const r = await rest("/products", { method: "POST", prefer: "return=representation", body: { title, kind: PK.includes(body.kind) ? body.kind : "other", description: clip(body.description, 3000, "Description"), link, price: clip(body.price, 60, "Price") } });
+      return { id: r[0].id };
+    }
+    if (key === "GET /products/:id") {
+      const pid = +seg[1];
+      if (sess) { try { await rest("/rpc/record_view", { method: "POST", body: { pid } }); } catch { /* view not counted */ } }
+      const r = await rest(`/products?id=eq.${pid}&select=${enc("*,owner:profiles!owner_id(username)")}`);
+      if (!r.length) fail("Product not found");
+      const starred = sess ? (await rest(`/product_stars?product_id=eq.${pid}&select=product_id`)).length > 0 : false;
+      return Object.assign(pcard(r[0]), { description: r[0].description, link: r[0].link, is_owner: !!sess && r[0].owner_id === sess.uid, starred });
+    }
+    if (key === "POST /products/:id/star") {
+      need(); return { starred: await rest("/rpc/toggle_star", { method: "POST", body: { pid: +seg[1] } }) };
+    }
     if (key === "GET /me/dashboard") {
       const uid = need(), prof = await myProfile();
       const mine = await rest(`/members?user_id=eq.${uid}&order=joined_at.desc&select=${enc("projects(" + CARD_SEL + ")")}`);
@@ -230,7 +266,9 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const tags = a => (a || []).map(t => `<span class="tag">${esc(t)}</span>`).join("");
 const CATS = ["Games", "Apps", "Websites", "AI", "Software", "Other"];
+const PKINDS = ["game", "app", "website", "other"], HUB_VIEWS = 100, HUB_STARS = 10;
 let me = null;
+const pgrid = l => l.length ? l.map(p => `<a class="card" href="#/product/${p.id}"><h3>${esc(p.title)}</h3><div class="mut">${esc(p.kind)} · by ${esc(p.owner)}</div><p>⭐ ${p.stars} · 👁 ${p.views}${p.price ? " · " + esc(p.price) : ""}</p><p>${esc(p.description)}</p></a>`).join("") : `<p class="mut">Nothing here yet.</p>`;
 
 function toast(m) { const t = $("#toast"); t.textContent = m; t.classList.add("show"); setTimeout(() => t.classList.remove("show"), 2600); }
 function go(h) { location.hash = h; }
@@ -240,7 +278,7 @@ function soon(name, phase) {
 
 function nav() {
   const cur = location.hash || "#/";
-  const L = [["#/", "Home"], ["#/projects", "Projects"], ["#/developers", "Developers"], ["#/companies", "Companies"], ["#/studio", "Coding Studio"]];
+  const L = [["#/", "Home"], ["#/projects", "Projects"], ["#/developers", "Developers"], ["#/products", "Marketplace"], ["#/hub", "Hub"], ["#/companies", "Companies"], ["#/studio", "Coding Studio"]];
   if (me) L.push(["#/dashboard", "Dashboard"], ["#/profile", "Profile"]); else L.push(["#/login", "Login"], ["#/signup", "Sign up"]);
   $("#links").innerHTML = L.map(([h, t]) => `<a href="${h}" class="${cur === h ? "on" : ""}">${t}</a>`).join("") + (me ? `<a href="#" id="out">Logout</a>` : "");
   const o = $("#out"); if (o) o.onclick = e => { e.preventDefault(); API.token = null; me = null; toast("Logged out"); go("#/"); nav(); };
@@ -310,14 +348,17 @@ const pages = {
   async developers() {
     setTimeout(() => {
       const run = async () => {
+        const g = id => encodeURIComponent($(id).value);
         try {
-          const list = await API.call(`/developers?q=${encodeURIComponent($("#q").value)}&country=${encodeURIComponent($("#c").value)}`);
-          $("#list").innerHTML = list.length ? list.map(u => `<div class="card"><h3>${esc(u.username)}</h3><div class="mut">${esc(u.country) || "Country not set"} · ${esc(u.language)}</div>${tags(u.skills)}<p>${esc(u.bio)}</p></div>`).join("") : `<p class="mut">No developers found.</p>`;
+          const list = await API.call(`/developers?q=${g("#q")}&country=${g("#c")}&level=${g("#lv")}&specialty=${g("#sp")}&availability=${g("#av")}`);
+          const box = u => `<div class="card"><h3>${esc(u.kind === "team" && u.team_name ? u.team_name : u.username)}</h3><div class="mut">${esc(u.country) || "Country not set"} · ${esc(u.language)} · ${esc(u.level)}</div><p>${u.availability === "busy" ? "🔴 Busy" : "🟢 Available"}${u.specialty ? " · " + esc(u.specialty) : ""}${u.price ? " · " + esc(u.price) : ""}</p>${tags(u.skills)}<p>${esc(u.bio)}</p></div>`;
+          const sec = (t, a) => `<h3>${t} (${a.length})</h3><div class="grid">${a.map(box).join("") || '<p class="mut">None found.</p>'}</div>`;
+          $("#list").innerHTML = sec("Solo developers", list.filter(u => u.kind !== "team")) + sec("Teams", list.filter(u => u.kind === "team"));
         } catch (x) { toast(x.message); }
       };
       $("#s").onclick = run; run();
     });
-    return `<h1>Developers</h1><div class="bar"><input id="q" placeholder="Skill or username"><input id="c" placeholder="Country"><button id="s" class="btn">Search</button></div><div id="list" class="grid"></div><p class="mut">Collaboration requests: coming soon.</p>`;
+    return `<h1>Developers</h1><div class="bar"><input id="q" placeholder="Skill or name"><input id="c" placeholder="Country"></div><div class="bar"><select id="lv"><option value="">Any level</option><option value="beginner">Beginner</option><option value="intermediate">Intermediate</option><option value="expert">Expert</option></select><select id="sp"><option value="">Any speciality</option>${CATS.map(c => `<option>${c}</option>`).join("")}</select><select id="av"><option value="">Any availability</option><option value="available">Available</option><option value="busy">Busy</option></select><button id="s" class="btn">Search</button></div><div id="list"></div><p class="mut">Contact requests and chat: coming soon.</p>`;
   },
   async dashboard() {
     if (!guard()) return "";
@@ -328,7 +369,33 @@ const pages = {
   profile() {
     if (!guard()) return "";
     setTimeout(() => submit($("#f"), async d => { me = await API.call("/users/me", "PATCH", d); toast("Profile saved"); }));
-    return `<h1>Profile: ${esc(me.username)}</h1><form id="f"><label>Country<input name="country" value="${esc(me.country)}" maxlength="60"></label><label>Language<input name="language" value="${esc(me.language)}" maxlength="30"></label><label>Skills (comma separated)<input name="skills" value="${esc(me.skills.join(", "))}" maxlength="300"></label><label>Bio<textarea name="bio" rows="4" maxlength="1000">${esc(me.bio)}</textarea></label><button class="btn">Save</button><p class="mut">Profile photo upload: coming soon.</p></form>`;
+    const sel = (n, opts, v) => `<select name="${n}">${opts.map(([k, t]) => `<option value="${k}" ${k === v ? "selected" : ""}>${t}</option>`).join("")}</select>`;
+    return `<h1>Profile: ${esc(me.username)}</h1><form id="f"><label>I am${sel("kind", [["solo", "Solo developer"], ["team", "A team"]], me.kind)}</label><label>Team name (if team)<input name="team_name" value="${esc(me.team_name)}" maxlength="60"></label><label>Level${sel("level", [["beginner", "Beginner"], ["intermediate", "Intermediate"], ["expert", "Expert"]], me.level)}</label><label>Speciality${sel("specialty", [["", "Not set"]].concat(CATS.map(c => [c, c])), me.specialty)}</label><label>Availability${sel("availability", [["available", "Available"], ["busy", "Busy"]], me.availability)}</label><label>Approx price (e.g. from $50)<input name="price" value="${esc(me.price)}" maxlength="60"></label><label>Country<input name="country" value="${esc(me.country)}" maxlength="60"></label><label>Language<input name="language" value="${esc(me.language)}" maxlength="30"></label><label>Skills (comma separated)<input name="skills" value="${esc(me.skills.join(", "))}" maxlength="300"></label><label>Bio<textarea name="bio" rows="4" maxlength="1000">${esc(me.bio)}</textarea></label><button class="btn">Save</button><p class="mut">Profile photo upload: coming soon.</p></form>`;
+  },
+  async products() {
+    setTimeout(() => {
+      const run = async () => {
+        try { $("#list").innerHTML = pgrid(await API.call(`/products?q=${encodeURIComponent($("#q").value)}&kind=${encodeURIComponent($("#k").value)}`)); } catch (x) { toast(x.message); }
+      };
+      $("#s").onclick = run; run();
+    });
+    return `<h1>Marketplace</h1><div class="bar"><input id="q" placeholder="Search"><select id="k"><option value="">All types</option>${PKINDS.map(k => `<option>${k}</option>`).join("")}</select><button id="s" class="btn">Search</button><a class="btn sec" href="#/newproduct">Add product</a></div><div id="list" class="grid"></div>`;
+  },
+  newproduct() {
+    if (!guard()) return "";
+    setTimeout(() => submit($("#f"), async d => { const p = await API.call("/products", "POST", d); toast("Product added"); go("#/product/" + p.id); }));
+    return `<h1>Add product</h1><form id="f"><label>Title<input name="title" required minlength="3" maxlength="100"></label><label>Type<select name="kind">${PKINDS.map(k => `<option>${k}</option>`).join("")}</select></label><label>Description<textarea name="description" rows="4" maxlength="3000"></textarea></label><label>Live demo link (https://, optional)<input name="link" type="url" placeholder="https://"></label><label>Price (optional, e.g. Free or $5)<input name="price" maxlength="60"></label><button class="btn">Publish</button><p class="mut">File upload (APK/ZIP): coming soon. For now add a link.</p></form>`;
+  },
+  async product(id) {
+    const p = await API.call("/products/" + id);
+    setTimeout(() => { const b = $("#star"); if (b) b.onclick = async () => { try { await API.call(`/products/${id}/star`, "POST"); render(); } catch (x) { toast(x.message); } }; });
+    const act = !me ? `<a class="btn" href="#/login">Login to star</a>` : p.is_owner ? `<span class="tag">Your product</span>` : `<button id="star" class="btn ${p.starred ? "sec" : ""}">${p.starred ? "★ Starred (tap to undo)" : "☆ Star this"}</button>`;
+    const inHub = p.views >= HUB_VIEWS && p.stars >= HUB_STARS;
+    return `<h1>${esc(p.title)}</h1><p class="mut">${esc(p.kind)} · by ${esc(p.owner)}${p.price ? " · " + esc(p.price) : ""}</p><div class="card"><p>${esc(p.description) || "No description."}</p>${p.link ? `<p><a href="${esc(p.link)}" target="_blank" rel="noopener noreferrer">Open live demo</a></p>` : ""}</div><p>⭐ ${p.stars} stars · 👁 ${p.views} viewers</p><p class="mut">Hub needs ${HUB_VIEWS} logged-in viewers and ${HUB_STARS} stars. ${inHub ? "✅ In the Hub" : "Not in the Hub yet"}</p><div class="bar">${act}</div><p class="mut">Contact and chat: coming soon.</p>`;
+  },
+  async hub() {
+    const l = await API.call("/hub");
+    return `<h1>🏆 Hub</h1><p class="mut">Products with ${HUB_VIEWS}+ logged-in viewers and ${HUB_STARS}+ stars.</p><div class="grid">${pgrid(l)}</div>`;
   },
   companies: () => soon("Companies", "Phase 7"),
   studio: () => soon("Coding Studio", "Phase 4"),
